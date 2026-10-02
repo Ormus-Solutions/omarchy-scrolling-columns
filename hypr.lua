@@ -1,0 +1,841 @@
+-- ormus.scrolling-columns
+-- One, two, or three scrolling columns fill the screen. A further tiled
+-- window stacks in the focused column. Closing a column walks back to
+-- thirds, halves, or one full column. Four or more columns are left alone.
+-- Super+F fills a split column first, then the monitor.
+
+-- Columns are inferred from window x. Hyprland does not expose a column id.
+-- A new tiled window on a scrolling workspace equalizes 1, 2, or 3 columns.
+-- Past that it is consumed into the column that had focus. Closing a column
+-- walks that ladder back. A row that already has four or more columns is
+-- not resized.
+
+local focus_hist = {}
+-- Highest column count seen on a scrolling workspace. Close uses the
+-- window's own x, but this is the fallback when that position is gone.
+local column_seen = {}
+local arrange_hold = 0
+-- Split column promoted to its own tile, then to the monitor.
+-- Native fullscreen would expel the window into a new column instead.
+local column_zoom = nil
+
+local function pos_x(win)
+  local at = win and win.at
+  if type(at) ~= "table" then
+    return 0
+  end
+  if at.x ~= nil then
+    return at.x
+  end
+  return at[1] or 0
+end
+
+local function pos_y(win)
+  local at = win and win.at
+  if type(at) ~= "table" then
+    return 0
+  end
+  if at.y ~= nil then
+    return at.y
+  end
+  return at[2] or 0
+end
+
+local function tiled_on(ws, ignore)
+  local found = {}
+  for _, win in ipairs(ws:get_windows() or {}) do
+    if win.mapped and not win.floating and not win.hidden and win.address ~= ignore then
+      table.insert(found, win)
+    end
+  end
+  return found
+end
+
+local function columns_of(ws, ignore)
+  local windows = tiled_on(ws, ignore)
+  table.sort(windows, function(a, b)
+    return pos_x(a) < pos_x(b)
+  end)
+  local cols = {}
+  for _, win in ipairs(windows) do
+    local col = cols[#cols]
+    if col and math.abs(pos_x(col[1]) - pos_x(win)) < 48 then
+      table.insert(col, win)
+    else
+      table.insert(cols, { win })
+    end
+  end
+  return cols
+end
+
+local function column_index(cols, addr)
+  if not addr then
+    return nil
+  end
+  for i, col in ipairs(cols) do
+    for _, win in ipairs(col) do
+      if win.address == addr then
+        return i
+      end
+    end
+  end
+  return nil
+end
+
+local function focus_addr(addr)
+  if not addr or addr == "" then
+    return false
+  end
+  hl.dispatch(hl.dsp.focus({ window = "address:" .. addr }))
+  local active = hl.get_active_window()
+  return active ~= nil and active.address == addr
+end
+
+local function note_focus(win)
+  if not win or not win.workspace or win.workspace.special then
+    return
+  end
+  local id = win.workspace.id
+  local addr = win.address
+  if not id or not addr then
+    return
+  end
+  local slot = focus_hist[id]
+  if not slot then
+    focus_hist[id] = { current = addr }
+    return
+  end
+  if slot.current == addr then
+    return
+  end
+  slot.previous = slot.current
+  slot.current = addr
+end
+
+local function remember_columns(ws)
+  if arrange_hold > 0 or not ws or not ws.id or ws.special or ws.tiled_layout ~= "scrolling" then
+    return
+  end
+  local n = #columns_of(ws)
+  local prev = column_seen[ws.id]
+  if not prev or n >= prev then
+    column_seen[ws.id] = n
+  end
+end
+
+note_focus(hl.get_active_window())
+hl.on("window.active", function(win)
+  note_focus(win)
+  remember_columns(win and win.workspace)
+end)
+
+local function workspace_by_id(id)
+  for _, ws in ipairs(hl.get_workspaces()) do
+    if ws.id == id then
+      return ws
+    end
+  end
+  return nil
+end
+
+-- layout messages hit the monitor's active workspace. On dwindle,
+-- colresize / consume / swapcol are errors and Hyprland toasts them.
+local function layout_msg(ws, msg)
+  if not ws or ws.tiled_layout ~= "scrolling" then
+    return false
+  end
+  local active = hl.get_active_workspace()
+  if not active or active.id ~= ws.id or active.tiled_layout ~= "scrolling" then
+    return false
+  end
+  hl.dispatch(hl.dsp.layout(msg))
+  return true
+end
+
+local function resize_all(ws, frac)
+  local active = hl.get_active_workspace()
+  local on_ws = active and active.id == ws.id
+  local keep = hl.get_active_window()
+  local keep_addr = keep and keep.address
+  if not on_ws then
+    local cols = columns_of(ws)
+    local addr = cols[1] and cols[1][1] and cols[1][1].address
+    if not addr or not focus_addr(addr) then
+      return
+    end
+  end
+  layout_msg(ws, "colresize all " .. frac)
+  if not on_ws and keep_addr then
+    local still = hl.get_window("address:" .. keep_addr)
+    if still then
+      focus_addr(keep_addr)
+    end
+  end
+end
+
+local function others_tiled(ws, addr)
+  local n = 0
+  for _, win in ipairs(tiled_on(ws)) do
+    if win.address ~= addr then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+-- consume pulls the next column into the focused one. Park the new
+-- column on the target's right, focus the target, then consume.
+-- Stop if a swap does not move it, so wrap cannot spin.
+local function stack_into(ws, addr, target)
+  if ws.tiled_layout ~= "scrolling" then
+    return
+  end
+  for _ = 1, 8 do
+    local cols = columns_of(ws)
+    local new_i = column_index(cols, addr)
+    local tgt_i = column_index(cols, target)
+    if not new_i then
+      return
+    end
+    if not tgt_i then
+      if new_i <= 1 then
+        return
+      end
+      tgt_i = new_i - 1
+      local left = cols[tgt_i] and cols[tgt_i][1]
+      target = left and left.address
+      if not target then
+        return
+      end
+    end
+    if new_i == tgt_i then
+      return
+    end
+    if new_i == tgt_i + 1 then
+      local tgt = cols[tgt_i] and cols[tgt_i][1]
+      local tgt_addr = tgt and tgt.address
+      if not focus_addr(tgt_addr) then
+        return
+      end
+      layout_msg(ws, "consume")
+      focus_addr(addr)
+      return
+    end
+    if not focus_addr(addr) then
+      return
+    end
+    local before = pos_x(hl.get_window("address:" .. addr))
+    if new_i > tgt_i then
+      layout_msg(ws, "swapcol l")
+    else
+      layout_msg(ws, "swapcol r")
+    end
+    local moved = hl.get_window("address:" .. addr)
+    if not moved or math.abs(pos_x(moved) - before) < 2 then
+      return
+    end
+  end
+end
+
+local function hold_arrange(ms)
+  arrange_hold = arrange_hold + 1
+  hl.timer(function()
+    arrange_hold = math.max(0, arrange_hold - 1)
+  end, { timeout = ms, type = "oneshot" })
+end
+
+local function move_silent(win, workspace)
+  if not win then
+    return
+  end
+  hl.dispatch(hl.dsp.window.move({
+    window = win,
+    workspace = workspace,
+    follow = false,
+  }))
+end
+
+-- fit all also resets the scroll offset, so a shorter row cannot stay centered.
+local function fill_row(ws)
+  if not ws or ws.tiled_layout ~= "scrolling" then
+    return
+  end
+  local cols = columns_of(ws)
+  local n = #cols
+  if n == 0 or n > 3 then
+    return
+  end
+  for _, win in ipairs(tiled_on(ws)) do
+    if (tonumber(win.fullscreen) or 0) >= 2 then
+      return
+    end
+  end
+  local active = hl.get_active_workspace()
+  local on_ws = active and active.id == ws.id
+  local keep = hl.get_active_window()
+  local keep_addr = keep and keep.address
+  if not on_ws then
+    local addr = cols[1] and cols[1][1] and cols[1][1].address
+    if not addr or not focus_addr(addr) then
+      return
+    end
+  end
+  layout_msg(ws, "fit all")
+  if not on_ws and keep_addr then
+    local still = hl.get_window("address:" .. keep_addr)
+    if still then
+      focus_addr(keep_addr)
+    end
+  end
+  if ws.id then
+    column_seen[ws.id] = #columns_of(ws)
+  end
+end
+
+local function arrange_open(addr)
+  if arrange_hold > 0 then
+    return
+  end
+  local win = hl.get_window("address:" .. addr)
+  if not win or not win.mapped or win.floating or win.hidden or not win.workspace then
+    return
+  end
+  local ws = win.workspace
+  if ws.special then
+    return
+  end
+  if ws.tiled_layout ~= "scrolling" then
+    if others_tiled(ws, addr) > 0 then
+      return
+    end
+    hl.workspace_rule({
+      workspace = tostring(ws.id),
+      layout = "scrolling",
+    })
+    hl.exec_scheduled_prop_refresh_immediately()
+    return
+  end
+  if not ws.id then
+    return
+  end
+  local n = #columns_of(ws)
+  if n <= 1 then
+    column_seen[ws.id] = math.max(column_seen[ws.id] or 0, n)
+    return
+  end
+  if n <= 3 then
+    if not focus_addr(addr) then
+      return
+    end
+    resize_all(ws, n == 2 and "0.5" or "0.333")
+    focus_addr(addr)
+    column_seen[ws.id] = n
+    return
+  end
+  column_seen[ws.id] = n
+  local slot = focus_hist[ws.id] or {}
+  local target = slot.current
+  if target == addr then
+    target = slot.previous
+  end
+  stack_into(ws, addr, target)
+end
+
+-- Other windows in the focused column, top to bottom. A group is one tile.
+local function column_siblings(ws, addr)
+  for _, col in ipairs(columns_of(ws)) do
+    local hit = false
+    local grouped = false
+    for _, win in ipairs(col) do
+      if win.group then
+        grouped = true
+      end
+      if win.address == addr then
+        hit = true
+      end
+    end
+    if hit then
+      if grouped or #col < 2 then
+        return nil
+      end
+      table.sort(col, function(a, b)
+        return pos_y(a) < pos_y(b)
+      end)
+      local mates = {}
+      for _, win in ipairs(col) do
+        if win.address and win.address ~= addr then
+          table.insert(mates, win.address)
+        end
+      end
+      if #mates == 0 then
+        return nil
+      end
+      return mates
+    end
+  end
+  return nil
+end
+
+local function restore_siblings(zoom, refill)
+  if not zoom or not zoom.siblings then
+    return
+  end
+  hold_arrange(250)
+  for _, addr in ipairs(zoom.siblings) do
+    move_silent(hl.get_window("address:" .. addr), tostring(zoom.id))
+  end
+  hl.timer(function()
+    local live = workspace_by_id(zoom.id)
+    if not live then
+      return
+    end
+    local anchor = zoom.focus
+    if not hl.get_window("address:" .. tostring(anchor or "")) then
+      anchor = nil
+      for _, addr in ipairs(zoom.siblings) do
+        local win = hl.get_window("address:" .. addr)
+        if win and win.mapped and win.workspace and win.workspace.id == zoom.id then
+          anchor = addr
+          break
+        end
+      end
+    end
+    if anchor then
+      for _, addr in ipairs(zoom.siblings) do
+        if addr ~= anchor then
+          local win = hl.get_window("address:" .. addr)
+          if win and win.workspace and win.workspace.id == zoom.id and not win.floating then
+            stack_into(live, addr, anchor)
+          end
+        end
+      end
+      focus_addr(anchor)
+    end
+    if refill then
+      fill_row(live)
+    end
+  end, { timeout = 80, type = "oneshot" })
+end
+
+local function is_monitor_fullscreen(win)
+  return win and ((tonumber(win.fullscreen) or 0) >= 2 or win.fullscreen == true)
+end
+
+local function set_fullscreen(win, action)
+  hl.dispatch(hl.dsp.window.fullscreen({
+    window = win,
+    mode = "fullscreen",
+    action = action,
+  }))
+end
+
+-- First press fills the column. Second fills the monitor. Third restores the split.
+local function super_fullscreen()
+  local win = hl.get_active_window()
+  if not win or not win.address then
+    return
+  end
+  if column_zoom and win.address ~= column_zoom.focus then
+    local zoom = column_zoom
+    column_zoom = nil
+    restore_siblings(zoom, false)
+    return
+  end
+  if column_zoom and win.address == column_zoom.focus then
+    if is_monitor_fullscreen(win) then
+      local zoom = column_zoom
+      column_zoom = nil
+      set_fullscreen(win, "unset")
+      hl.timer(function()
+        restore_siblings(zoom, false)
+      end, { timeout = 80, type = "oneshot" })
+      return
+    end
+    set_fullscreen(win, "set")
+    return
+  end
+  if is_monitor_fullscreen(win) or win.floating or win.group then
+    set_fullscreen(win, "toggle")
+    return
+  end
+  local ws = win.workspace
+  if not ws or ws.special or ws.tiled_layout ~= "scrolling" then
+    set_fullscreen(win, "toggle")
+    return
+  end
+  local mates = column_siblings(ws, win.address)
+  if not mates then
+    set_fullscreen(win, "toggle")
+    return
+  end
+  column_zoom = { id = ws.id, focus = win.address, siblings = mates }
+  hold_arrange(200)
+  for _, addr in ipairs(mates) do
+    move_silent(hl.get_window("address:" .. addr), "special:column-zoom")
+  end
+end
+
+hl.on("window.open", function(win)
+  if not win or not win.address or not win.workspace or win.workspace.special or win.floating or win.hidden then
+    return
+  end
+  local addr = win.address
+  hl.timer(function()
+    if arrange_hold > 0 then
+      return
+    end
+    arrange_open(addr)
+  end, { timeout = 80, type = "oneshot" })
+end)
+
+hl.on("window.active", function(win)
+  if arrange_hold > 0 or not column_zoom then
+    return
+  end
+  if win and (win.address == column_zoom.focus or is_monitor_fullscreen(win)) then
+    return
+  end
+  local zoom = column_zoom
+  column_zoom = nil
+  restore_siblings(zoom, false)
+end)
+
+hl.on("window.close", function(win)
+  if not win or not win.address then
+    return
+  end
+  local addr = win.address
+  if column_zoom and addr == column_zoom.focus then
+    local zoom = column_zoom
+    column_zoom = nil
+    hl.timer(function()
+      restore_siblings(zoom, true)
+    end, { timeout = 80, type = "oneshot" })
+    return
+  end
+  if not win.workspace or win.workspace.special or win.floating then
+    return
+  end
+  local ws = win.workspace
+  local id = ws.id
+  if not id or ws.tiled_layout ~= "scrolling" then
+    return
+  end
+  -- The closed window is already out of the tiled set. Its x says whether
+  -- a sibling still holds that column.
+  local remaining = columns_of(ws, addr)
+  local n_now = #remaining
+  local known = type(win.at) == "table"
+  local shared = false
+  if known then
+    local px = pos_x(win)
+    for _, col in ipairs(remaining) do
+      if col[1] and math.abs(pos_x(col[1]) - px) < 48 then
+        shared = true
+        break
+      end
+    end
+  end
+  local before = known and (shared and n_now or (n_now + 1)) or column_seen[id]
+  if not before or before > 3 then
+    return
+  end
+  hl.timer(function()
+    if arrange_hold > 0 then
+      return
+    end
+    local live = workspace_by_id(id)
+    if not live or live.tiled_layout ~= "scrolling" then
+      return
+    end
+    local now = #columns_of(live)
+    column_seen[id] = now
+    if now == 0 or now >= before or now > 3 then
+      return
+    end
+    fill_row(live)
+  end, { timeout = 80, type = "oneshot" })
+end)
+
+hl.unbind("SUPER + F")
+hl.bind("SUPER + F", super_fullscreen, { description = "Full screen, column first when it is split" })
+
+hl.unbind("SUPER + RETURN")
+hl.bind("SUPER + RETURN", function()
+  local ws = hl.get_active_workspace()
+  if not ws then
+    hl.dispatch(hl.dsp.exec_cmd("omarchy-launch-terminal"))
+    return
+  end
+  if not ws.special and ws.tiled_layout ~= "scrolling" then
+    hl.workspace_rule({
+      workspace = tostring(ws.id),
+      layout = "scrolling",
+    })
+    hl.exec_scheduled_prop_refresh_immediately()
+  end
+  hl.dispatch(hl.dsp.exec_cmd("omarchy-launch-terminal"))
+end, { description = "Terminal" })
+
+-- Super+Alt+G: pull this tab out, or press again to rejoin the window beside it.
+local function hypr_vec2(value)
+  if type(value) ~= "table" then
+    return 0, 0
+  end
+  if value.x ~= nil then
+    return value.x, value.y or 0
+  end
+  return value[1] or 0, value[2] or 0
+end
+
+local function hypr_window_center(window)
+  local x, y = hypr_vec2(window.at)
+  local w, h = hypr_vec2(window.size)
+  return x + w / 2, y + h / 2
+end
+
+local function hypr_adjacent_dir(active)
+  local workspace = active.workspace
+  if not workspace then
+    return nil
+  end
+
+  local ax, ay = hypr_window_center(active)
+  local best_dist, best_dir = nil, nil
+
+  for _, window in ipairs(hl.get_workspace_windows(workspace) or {}) do
+    if window.address ~= active.address and window.mapped and not window.hidden and not window.floating then
+      local x, y = hypr_window_center(window)
+      local dx, dy = x - ax, y - ay
+      local dist = dx * dx + dy * dy
+      if dist > 1 and (not best_dist or dist < best_dist) then
+        best_dist = dist
+        if math.abs(dx) >= math.abs(dy) then
+          best_dir = dx > 0 and "r" or "l"
+        else
+          best_dir = dy > 0 and "d" or "u"
+        end
+      end
+    end
+  end
+
+  return best_dir
+end
+
+hl.unbind("SUPER + ALT + G")
+o.bind("SUPER + ALT + G", "Split tab out / rejoin adjacent", function()
+  local active = hl.get_active_window()
+  if not active then
+    return
+  end
+
+  if active.group then
+    hl.dispatch(hl.dsp.window.move({ out_of_group = true }))
+    return
+  end
+
+  local dir = hypr_adjacent_dir(active)
+  if not dir then
+    return
+  end
+
+  hl.dispatch(hl.dsp.window.move({ into_or_create_group = dir }))
+end)
+
+local hypr_last_ungrouped = {}
+
+local function hypr_window_by_address(addr)
+  if not addr then
+    return nil
+  end
+  local window = hl.get_window("address:" .. addr)
+  if window then
+    return window
+  end
+  window = hl.get_window(addr)
+  if window then
+    return window
+  end
+  for _, candidate in ipairs(hl.get_windows({ mapped = true }) or {}) do
+    if candidate.address == addr then
+      return candidate
+    end
+  end
+  return nil
+end
+
+local function hypr_add_window(list, seen, window)
+  if not window or not window.address or seen[window.address] then
+    return
+  end
+  seen[window.address] = true
+  table.insert(list, window)
+end
+
+local function hypr_group_windows(active)
+  local list, seen = {}, {}
+  hypr_add_window(list, seen, active)
+  local group = active and active.group
+  if not group then
+    return list
+  end
+
+  local members = group.members
+  if type(members) == "table" then
+    pcall(function()
+      for _, window in pairs(members) do
+        -- Group members are window userdata, not tables.
+        if type(window) == "userdata" or type(window) == "table" then
+          hypr_add_window(list, seen, window)
+        end
+      end
+    end)
+  end
+
+  if group.size and #list < group.size then
+    pcall(function()
+      for _, window in ipairs(hl.get_windows({ mapped = true }) or {}) do
+        if window.group == group then
+          hypr_add_window(list, seen, window)
+        end
+      end
+    end)
+  end
+
+  return list
+end
+
+local function hypr_join_windows(windows)
+  if #windows == 0 then
+    return
+  end
+  local first = hypr_window_by_address(windows[1].address) or windows[1]
+  if not first.group then
+    hl.dispatch(hl.dsp.group.toggle({ window = first }))
+    first = hypr_window_by_address(first.address) or first
+  end
+  local dirs = { "l", "r", "u", "d" }
+  for i = 2, #windows do
+    local window = hypr_window_by_address(windows[i].address) or windows[i]
+    -- group:add reports a hard error (and toasts) when a window cannot join.
+    -- into_group in a direction with no group is a no-op.
+    if window and not window.group then
+      for _, dir in ipairs(dirs) do
+        window = hypr_window_by_address(window.address) or window
+        if not window or window.group then
+          break
+        end
+        hl.dispatch(hl.dsp.window.move({ window = window, into_group = dir }))
+      end
+    end
+  end
+end
+
+-- Was Omarchy "Toggle window grouping" (togglegroup).
+hl.unbind("SUPER + G")
+o.bind("SUPER + G", "Ungroup all / regroup them", function()
+  local active = hl.get_active_window()
+  if not active then
+    return
+  end
+
+  if active.group then
+    local members = hypr_group_windows(active)
+    hypr_last_ungrouped = {}
+    for _, window in ipairs(members) do
+      table.insert(hypr_last_ungrouped, window.address)
+    end
+    hl.dispatch(hl.dsp.group.toggle({ window = active }))
+    for i = #members, 1, -1 do
+      local window = hypr_window_by_address(members[i].address)
+      if window and window.group then
+        hl.dispatch(hl.dsp.window.move({ window = window, out_of_group = true }))
+      end
+    end
+    return
+  end
+
+  local remembered = {}
+  local focused_in_set = false
+  for _, addr in ipairs(hypr_last_ungrouped) do
+    local window = hypr_window_by_address(addr)
+    if window and window.mapped and not window.hidden then
+      table.insert(remembered, window)
+      if window.address == active.address then
+        focused_in_set = true
+      end
+    end
+  end
+
+  if focused_in_set and #remembered >= 2 then
+    hypr_join_windows(remembered)
+    return
+  end
+
+  hl.dispatch(hl.dsp.group.toggle({ window = active }))
+end)
+
+-- Omarchy group navigation toasts when the index is past the end of the
+-- tab bar. Skip that instead of sending it. Next/prev on a window that
+-- is not a group is a no-op here too.
+local function hypr_group_size(window)
+  local group = window and window.group
+  if not group then
+    return 0
+  end
+  return tonumber(group.size) or 0
+end
+
+local function hypr_group_step(forward)
+  local active = hl.get_active_window()
+  if hypr_group_size(active) < 2 then
+    return
+  end
+  if forward then
+    hl.dispatch(hl.dsp.group.next())
+  else
+    hl.dispatch(hl.dsp.group.prev())
+  end
+end
+
+local function hypr_group_index(index)
+  local active = hl.get_active_window()
+  local size = hypr_group_size(active)
+  if index < 1 or index > size then
+    return
+  end
+  hl.dispatch(hl.dsp.group.active({ index = index }))
+end
+
+hl.unbind("SUPER + ALT + TAB")
+hl.unbind("SUPER + ALT + SHIFT + TAB")
+o.bind("SUPER + ALT + TAB", "Next window in group", function()
+  hypr_group_step(true)
+end)
+o.bind("SUPER + ALT + SHIFT + TAB", "Previous window in group", function()
+  hypr_group_step(false)
+end)
+
+hl.unbind("SUPER + CTRL + LEFT")
+hl.unbind("SUPER + CTRL + RIGHT")
+o.bind("SUPER + CTRL + LEFT", "Previous window in group", function()
+  hypr_group_step(false)
+end)
+o.bind("SUPER + CTRL + RIGHT", "Next window in group", function()
+  hypr_group_step(true)
+end)
+
+hl.unbind("SUPER + ALT + mouse_down")
+hl.unbind("SUPER + ALT + mouse_up")
+o.bind("SUPER + ALT + mouse_down", "Next window in group", function()
+  hypr_group_step(true)
+end)
+o.bind("SUPER + ALT + mouse_up", "Previous window in group", function()
+  hypr_group_step(false)
+end)
+
+-- Leave Super+Alt+1..4 alone. 5 still jumps to that group tab.
+hl.unbind("SUPER + ALT + code:14")
+o.bind("SUPER + ALT + code:14", "Switch to group window 5", function()
+  hypr_group_index(5)
+end)

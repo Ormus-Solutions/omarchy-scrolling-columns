@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "ormus.scrolling-columns",
+  "name": "Scrolling columns",
+  "version": "1.0.0",
+  "author": "Ormus Solutions",
+  "description": "One, two, or three scrolling columns fill the screen. The next window stacks in the focused column. Super+F fills that column, then the monitor.",
+  "kinds": ["service"],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}
