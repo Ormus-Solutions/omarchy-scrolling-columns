@@ -50,3 +50,15 @@ omarchy plugin remove ormus.scrolling-columns
 | Super+Alt+Tab / Super+Ctrl+Left / Super+Ctrl+Right | Next or previous tab, and only when a group has two or more |
 
 Super+Alt+1 through 4 are not rebound.
+
+## Tests
+
+`test/run.sh` runs the Super+F tests. Start it from a terminal inside Hyprland:
+
+```bash
+test/run.sh
+```
+
+It starts a second, hidden Hyprland with two virtual screens, opens test windows there, and presses Super+F through the plugin's own handler. Nothing shows on your monitors and your focus stays where it is. Each test compares the row before and after.
+
+The tests are in `test/sequences.txt`, one per line. A full run takes about five minutes. It needs `foot` and `jq`. The options are listed at the top of `test/run.sh`.
