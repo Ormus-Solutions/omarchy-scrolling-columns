@@ -2,9 +2,9 @@
 
 Omarchy plugin for the Hyprland scrolling layout.
 
-One tiled window fills the screen. Two split it in half. Three make equal columns. Another window stacks inside the focused column instead of shrinking the row. Closing a column walks back: thirds become halves, halves become one full column. A row that already has four or more columns is left alone.
+One tiled window fills the screen. Two split it in half. Three make equal columns. Another window stacks inside the focused column instead of shrinking the row. Closing a column walks back: thirds become halves, halves become one full column. A row that already has four or more columns is left alone. Dragging a window in from another monitor uses that same ladder, and the monitor it left walks back the same way.
 
-Super+F on a split column fills that column first. A second press fills the monitor. A third press restores the split. A column that is not split still fullscreens in one press.
+Super+F on a split column fills that column first. A second press covers the monitor and leaves the other columns in place. A third press restores the split and the row. A column that is not split covers the monitor, and the next press puts the other columns back.
 
 Group tab keys no longer toast when the focused window is not in a group, or when Super+Alt+5 is past the last tab.
 
@@ -44,7 +44,7 @@ omarchy plugin remove ormus.scrolling-columns
 | Key | Action |
 | --- | --- |
 | Super+Enter | Turn this workspace onto scrolling, then open a terminal |
-| Super+F | Fill the split column, then the monitor |
+| Super+F | Fill a split column, then cover the monitor without moving the other columns. The next press restores the row |
 | Super+G | Ungroup the tabs, or regroup the same windows |
 | Super+Alt+G | Pull the tab out, or join it to the neighbor |
 | Super+Alt+Tab / Super+Ctrl+Left / Super+Ctrl+Right | Next or previous tab, and only when a group has two or more |
