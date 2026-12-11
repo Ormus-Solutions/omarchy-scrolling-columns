@@ -2,6 +2,8 @@
 -- One, two, or three scrolling columns fill the screen. A further tiled
 -- window stacks in the focused column. Closing a column walks back to
 -- thirds, halves, or one full column. Four or more columns are left alone.
+-- A window dragged in from another monitor uses that same ladder, and the
+-- monitor it left walks back the same way a close does.
 -- Super+F fills a split column first, then the monitor.
 
 -- Columns are inferred from window x. Hyprland does not expose a column id.
@@ -14,10 +16,16 @@ local focus_hist = {}
 -- Highest column count seen on a scrolling workspace. Close uses the
 -- window's own x, but this is the fallback when that position is gone.
 local column_seen = {}
+-- Workspace a tiled window last occupied. A drag fires move, not open,
+-- and by then the window is already on the destination.
+local window_home = {}
 local arrange_hold = 0
 -- Split column promoted to its own tile, then to the monitor.
 -- Native fullscreen would expel the window into a new column instead.
 local column_zoom = nil
+-- Unsplit column covered with the default fullscreen handler. The scrolling
+-- handler widens that column and leaves the side columns off the tape.
+local row_cover = nil
 
 local function pos_x(win)
   local at = win and win.at
@@ -91,7 +99,15 @@ local function focus_addr(addr)
   return active ~= nil and active.address == addr
 end
 
+local function remember_home(win)
+  if not win or not win.address or not win.workspace or win.workspace.special or win.floating then
+    return
+  end
+  window_home[win.address] = win.workspace.id
+end
+
 local function note_focus(win)
+  remember_home(win)
   if not win or not win.workspace or win.workspace.special then
     return
   end
@@ -124,6 +140,9 @@ local function remember_columns(ws)
 end
 
 note_focus(hl.get_active_window())
+for _, win in ipairs(hl.get_windows({ mapped = true }) or {}) do
+  remember_home(win)
+end
 hl.on("window.active", function(win)
   note_focus(win)
   remember_columns(win and win.workspace)
@@ -292,12 +311,43 @@ local function fill_row(ws)
   end
 end
 
-local function arrange_open(addr)
+local function schedule_fit(id)
+  hl.timer(function()
+    if arrange_hold > 0 then
+      return
+    end
+    local live = workspace_by_id(id)
+    if not live or live.tiled_layout ~= "scrolling" then
+      return
+    end
+    if #columns_of(live) > 3 then
+      return
+    end
+    fill_row(live)
+  end, { timeout = 80, type = "oneshot" })
+end
+
+-- Declared below. A new column is often not mapped, or not focused, on the
+-- first tick. Giving up there leaves it at half the screen, so the third
+-- column hangs off the monitor.
+local schedule_arrange
+
+local function arrange_open(addr, from_move, attempt)
+  attempt = attempt or 0
+  local function again()
+    if attempt < 6 then
+      schedule_arrange(addr, from_move, attempt + 1)
+    end
+  end
   if arrange_hold > 0 then
+    again()
     return
   end
   local win = hl.get_window("address:" .. addr)
   if not win or not win.mapped or win.floating or win.hidden or not win.workspace then
+    if win and not win.mapped and not win.floating and not win.hidden then
+      again()
+    end
     return
   end
   local ws = win.workspace
@@ -305,7 +355,9 @@ local function arrange_open(addr)
     return
   end
   if ws.tiled_layout ~= "scrolling" then
-    if others_tiled(ws, addr) > 0 then
+    -- A drag onto a dwindle workspace should not flip that workspace
+    -- over to scrolling. Opening the first window there still does.
+    if from_move or others_tiled(ws, addr) > 0 then
       return
     end
     hl.workspace_rule({
@@ -313,6 +365,7 @@ local function arrange_open(addr)
       layout = "scrolling",
     })
     hl.exec_scheduled_prop_refresh_immediately()
+    again()
     return
   end
   if not ws.id then
@@ -325,11 +378,14 @@ local function arrange_open(addr)
   end
   if n <= 3 then
     if not focus_addr(addr) then
+      schedule_fit(ws.id)
+      again()
       return
     end
     resize_all(ws, n == 2 and "0.5" or "0.333")
     focus_addr(addr)
     column_seen[ws.id] = n
+    schedule_fit(ws.id)
     return
   end
   column_seen[ws.id] = n
@@ -339,6 +395,13 @@ local function arrange_open(addr)
     target = slot.previous
   end
   stack_into(ws, addr, target)
+  schedule_fit(ws.id)
+end
+
+schedule_arrange = function(addr, from_move, attempt)
+  hl.timer(function()
+    arrange_open(addr, from_move, attempt or 0)
+  end, { timeout = 80, type = "oneshot" })
 end
 
 -- Other windows in the focused column, top to bottom. A group is one tile.
@@ -421,12 +484,29 @@ local function is_monitor_fullscreen(win)
   return win and ((tonumber(win.fullscreen) or 0) >= 2 or win.fullscreen == true)
 end
 
-local function set_fullscreen(win, action)
-  hl.dispatch(hl.dsp.window.fullscreen({
+local function set_fullscreen(win, action, layout_aware)
+  local request = {
     window = win,
     mode = "fullscreen",
     action = action,
-  }))
+  }
+  if layout_aware ~= nil then
+    request.layout_aware = layout_aware
+  end
+  hl.dispatch(hl.dsp.window.fullscreen(request))
+end
+
+local function schedule_row_restore(id)
+  hl.timer(function()
+    if arrange_hold > 0 then
+      return
+    end
+    local live = workspace_by_id(id)
+    if not live then
+      return
+    end
+    fill_row(live)
+  end, { timeout = 80, type = "oneshot" })
 end
 
 -- First press fills the column. Second fills the monitor. Third restores the split.
@@ -438,24 +518,45 @@ local function super_fullscreen()
   if column_zoom and win.address ~= column_zoom.focus then
     local zoom = column_zoom
     column_zoom = nil
-    restore_siblings(zoom, false)
+    if zoom.monitor then
+      local covered = hl.get_window("address:" .. zoom.focus)
+      if covered then
+        set_fullscreen(covered, "unset", false)
+        set_fullscreen(covered, "unset", true)
+      end
+    end
+    restore_siblings(zoom, zoom.monitor)
     return
   end
   if column_zoom and win.address == column_zoom.focus then
-    if is_monitor_fullscreen(win) then
+    if column_zoom.monitor or is_monitor_fullscreen(win) then
       local zoom = column_zoom
       column_zoom = nil
-      set_fullscreen(win, "unset")
+      set_fullscreen(win, "unset", false)
+      set_fullscreen(win, "unset", true)
       hl.timer(function()
-        restore_siblings(zoom, false)
+        restore_siblings(zoom, true)
       end, { timeout = 80, type = "oneshot" })
       return
     end
-    set_fullscreen(win, "set")
+    -- Cover the monitor. The scrolling handler would widen this column
+    -- and leave the columns to its left off the tape.
+    column_zoom.monitor = true
+    set_fullscreen(win, "set", false)
     return
   end
-  if is_monitor_fullscreen(win) or win.floating or win.group then
+  if win.floating or win.group then
     set_fullscreen(win, "toggle")
+    return
+  end
+  if is_monitor_fullscreen(win) or row_cover == win.address then
+    row_cover = nil
+    local ws = win.workspace
+    set_fullscreen(win, "unset", false)
+    set_fullscreen(win, "unset", true)
+    if ws and not ws.special and ws.id and ws.tiled_layout == "scrolling" then
+      schedule_row_restore(ws.id)
+    end
     return
   end
   local ws = win.workspace
@@ -465,7 +566,8 @@ local function super_fullscreen()
   end
   local mates = column_siblings(ws, win.address)
   if not mates then
-    set_fullscreen(win, "toggle")
+    row_cover = win.address
+    set_fullscreen(win, "set", false)
     return
   end
   column_zoom = { id = ws.id, focus = win.address, siblings = mates }
@@ -479,6 +581,7 @@ hl.on("window.open", function(win)
   if not win or not win.address or not win.workspace or win.workspace.special or win.floating or win.hidden then
     return
   end
+  remember_home(win)
   local addr = win.address
   hl.timer(function()
     if arrange_hold > 0 then
@@ -492,12 +595,90 @@ hl.on("window.active", function(win)
   if arrange_hold > 0 or not column_zoom then
     return
   end
-  if win and (win.address == column_zoom.focus or is_monitor_fullscreen(win)) then
+  if win and win.address == column_zoom.focus then
     return
   end
   local zoom = column_zoom
   column_zoom = nil
-  restore_siblings(zoom, false)
+  if zoom.monitor then
+    local covered = hl.get_window("address:" .. zoom.focus)
+    if covered then
+      set_fullscreen(covered, "unset", false)
+      set_fullscreen(covered, "unset", true)
+    end
+  end
+  restore_siblings(zoom, zoom.monitor)
+end)
+
+-- fit all needs a focused window on that workspace. After a drag the
+-- focused window has already left, so the workspace can still be the
+-- active one and the message is dropped.
+local function refill_after_leave(id)
+  local ws = workspace_by_id(id)
+  if not ws or ws.special or ws.tiled_layout ~= "scrolling" then
+    return
+  end
+  local cols = columns_of(ws)
+  local n = #cols
+  if n == 0 or n > 3 then
+    return
+  end
+  local addr = cols[1] and cols[1][1] and cols[1][1].address
+  if not addr or not focus_addr(addr) then
+    return
+  end
+  layout_msg(ws, "fit all")
+end
+
+-- window.open does not fire for a window that already exists, so a drag
+-- onto this monitor used to keep the default half-width column and shove
+-- another column off the screen.
+hl.on("window.move_to_workspace", function(win, dest)
+  if arrange_hold > 0 or not win or not win.address then
+    return
+  end
+  local addr = win.address
+  local old_id = window_home[addr]
+  dest = dest or win.workspace
+  local new_id = dest and not dest.special and dest.id or nil
+  if old_id == new_id then
+    return
+  end
+  if new_id then
+    window_home[addr] = new_id
+  else
+    window_home[addr] = nil
+  end
+  hl.timer(function()
+    if arrange_hold > 0 then
+      return
+    end
+    local keep = hl.get_active_window()
+    local keep_addr = keep and keep.address
+    if old_id then
+      refill_after_leave(old_id)
+    end
+    if not new_id then
+      if keep_addr then
+        focus_addr(keep_addr)
+      end
+      return
+    end
+    local moved = hl.get_window("address:" .. addr)
+    if not moved or not moved.mapped or moved.floating or moved.hidden then
+      if keep_addr then
+        focus_addr(keep_addr)
+      end
+      return
+    end
+    arrange_open(addr, true)
+    moved = hl.get_window("address:" .. addr)
+    if moved and moved.mapped then
+      focus_addr(addr)
+    elseif keep_addr then
+      focus_addr(keep_addr)
+    end
+  end, { timeout = 80, type = "oneshot" })
 end)
 
 hl.on("window.close", function(win)
@@ -505,6 +686,7 @@ hl.on("window.close", function(win)
     return
   end
   local addr = win.address
+  window_home[addr] = nil
   if column_zoom and addr == column_zoom.focus then
     local zoom = column_zoom
     column_zoom = nil
