@@ -1,0 +1,78 @@
+# One test per line:
+#
+#   LAYOUT | steps | window that holds focus at the end [| row shape at the end]
+#
+# Without a row shape, the row must end exactly as it started: same columns,
+# same places, same widths, same top-to-bottom order in each stack.
+#
+# Layouts, built with test windows named A, B, C...   (+ is a stack, top first)
+#   L2   [A] [B]            L3   [A] [B] [C]
+#   L2s  [A] [B+C]          L2t  [A+B] [C]
+#   L3s  [A] [B] [C+D]      L3m  [A] [B+D] [C]
+#   L4s  [A] [B] [C] [D+E]  four columns, wider than the screen
+#
+# Steps
+#   F:X    focus X, then Super+F
+#   P      Super+F again, on whatever has focus
+#   f:X    focus X, as a click or a shortcut would
+#   T      Alt+Tab
+#   m:X    move the pointer into X, off centre, then focus X (a mouse arriving)
+#   O:X    open window X here       O:X@2  open X on workspace 2, without focus
+#   X:X    close X
+#
+# After the steps, Super+F is pressed until nothing covers the screen.
+# Every test also checks that no window is left parked on the hidden
+# workspace. When the last step went to a window, the pointer must be on it.
+
+## core
+
+# Plain columns. Super+F covers the screen, focus moves, Super+F again.
+L2  | F:A f:B P | B
+L2  | F:B f:A P | A
+L3  | F:B f:A P | A
+L3  | F:B f:C P | C
+L2  | F:A T P   | B
+
+# A stack: the three presses on one window.
+L2s | F:B P     | B
+L2s | F:B P P   | B
+L2s | F:C P P   | C
+
+# A stack: fill the column with one press, then go to another window.
+L2s | F:B f:A   | A
+L2s | F:C f:A   | A
+L2s | F:A f:B P | B
+L2s | F:A f:C P | C
+L2t | F:A f:C   | C
+L2t | F:B f:C   | C
+L3s | F:C f:A   | A
+L3s | F:D f:B   | B
+L3m | F:B f:A   | A
+L3m | F:B f:C   | C
+L3m | F:D f:A   | A
+
+# A stack: two presses, so it covers the screen, then go to another window.
+L2s | F:B P f:A   | A
+L2s | F:C P f:A P | A
+L2t | F:B P f:C P | C
+L3s | F:C P f:B P | B
+L3m | F:D P f:C P | C
+
+## extra
+
+# The pointer goes back to where the mouse was, not to the window's centre.
+L2s | F:B m:A | A
+L2s | F:C m:A | A
+
+# Going to a window on another workspace, or another screen, keeps you there.
+L2s | O:D@2 F:B f:D | D
+L2s | O:E@9 F:B f:E | E
+
+# The filled window closes: its partner takes the column.
+L2s | F:B X:B | C | [A] [C]
+
+# A new window opens while a column is filled.
+L2s | F:B O:N | N | [A] [B+C] [N]
+
+# Four columns do not fit the screen. The stack still comes back together.
+L4s | F:D f:A | A | [A] [B] [C] [D+E]
