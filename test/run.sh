@@ -107,10 +107,12 @@ for entry in "${TESTS[@]}"; do
   trace="   start: $before"
   want_pointer=""
   for step in $steps; do
+    quick=0
+    case "$step" in *!) quick=1; step="${step%!}" ;; esac
     case "$step" in
-      F:*) focus "${step#F:}" 0.4; superf ;;
-      P) superf ;;
-      f:*) focus "${step#f:}" ;;
+      F:*) focus "${step#F:}" 0.4; SC_QUICK=$quick superf ;;
+      P) SC_QUICK=$quick superf ;;
+      f:*) SC_QUICK=$quick focus "${step#f:}" ;;
       T) alt_tab ;;
       m:*) want_pointer="$(pointer_into "${step#m:}")"; focus "${step#m:}" ;;
       O:*@*) name="${step#O:}"; spawn "${name%@*}" "${name#*@}" ;;
