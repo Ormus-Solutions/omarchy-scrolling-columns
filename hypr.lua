@@ -243,17 +243,55 @@ local function stack_into(ws, addr, target)
     if not focus_addr(addr) then
       return
     end
-    local before = pos_x(hl.get_window("address:" .. addr))
     if new_i > tgt_i then
       layout_msg(ws, "swapcol l")
     else
       layout_msg(ws, "swapcol r")
     end
-    local moved = hl.get_window("address:" .. addr)
-    if not moved or math.abs(pos_x(moved) - before) < 2 then
+    -- The row scrolls with the focused column, so the window can sit at the
+    -- same x after a swap. Its place in the row tells whether it moved.
+    if column_index(columns_of(ws), addr) == new_i then
       return
     end
   end
+end
+
+-- consume adds a window at the bottom of the stack. Walk this one back down
+-- to the place it had, counted from the top.
+local function sink_to(ws, addr, index)
+  if not index or index <= 1 then
+    return
+  end
+  for _, col in ipairs(columns_of(ws)) do
+    if column_index({ col }, addr) then
+      table.sort(col, function(a, b)
+        return pos_y(a) < pos_y(b)
+      end)
+      local at = nil
+      for i, win in ipairs(col) do
+        if win.address == addr then
+          at = i
+        end
+      end
+      local want = math.min(index, #col)
+      if at and want > at and focus_addr(addr) then
+        for _ = at + 1, want do
+          hl.dispatch(hl.dsp.window.move({ direction = "d" }))
+        end
+      end
+      return
+    end
+  end
+end
+
+local function holds(win, point)
+  if not win or not point or type(win.size) ~= "table" then
+    return false
+  end
+  local x, y = pos_x(win), pos_y(win)
+  local w = win.size.x or win.size[1] or 0
+  local h = win.size.y or win.size[2] or 0
+  return point.x >= x and point.x <= x + w and point.y >= y and point.y <= y + h
 end
 
 local function hold_arrange(ms)
@@ -404,7 +442,8 @@ schedule_arrange = function(addr, from_move, attempt)
   end, { timeout = 80, type = "oneshot" })
 end
 
--- Other windows in the focused column, top to bottom. A group is one tile.
+-- Other windows in the focused column, top to bottom, and the place the
+-- focused one has among them, counted from the top. A group is one tile.
 local function column_siblings(ws, addr)
   for _, col in ipairs(columns_of(ws)) do
     local hit = false
@@ -425,25 +464,41 @@ local function column_siblings(ws, addr)
         return pos_y(a) < pos_y(b)
       end)
       local mates = {}
-      for _, win in ipairs(col) do
-        if win.address and win.address ~= addr then
+      local index = nil
+      for i, win in ipairs(col) do
+        if win.address == addr then
+          index = i
+        elseif win.address then
           table.insert(mates, win.address)
         end
       end
       if #mates == 0 then
         return nil
       end
-      return mates
+      return mates, index
     end
   end
   return nil
 end
 
-local function restore_siblings(zoom, refill)
+-- Put the parked windows back into their column, in the order they had.
+-- `back` is the window to end on: the one focus moved to. Without it the
+-- zoomed window keeps focus.
+local function restore_siblings(zoom, back)
   if not zoom or not zoom.siblings then
     return
   end
+  -- Focusing a window also moves the pointer to its centre. Remember where
+  -- the pointer is, to put it back when the mouse brought focus here.
+  local pointer = back and hl.get_cursor_pos()
   hold_arrange(250)
+  -- A window joining a row lands right after the focused column. Focus the
+  -- zoomed window first, so its mates land next to it and not next to
+  -- whatever has focus now.
+  local home = zoom.focus and hl.get_window("address:" .. zoom.focus)
+  if home and home.mapped and home.workspace and home.workspace.id == zoom.id then
+    focus_addr(zoom.focus)
+  end
   for _, addr in ipairs(zoom.siblings) do
     move_silent(hl.get_window("address:" .. addr), tostring(zoom.id))
   end
@@ -472,10 +527,18 @@ local function restore_siblings(zoom, refill)
           end
         end
       end
-      focus_addr(anchor)
+      if anchor == zoom.focus then
+        sink_to(live, anchor, zoom.index)
+      end
     end
-    if refill then
-      fill_row(live)
+    -- The moves above scroll the row. Fit it again, as a close does.
+    fill_row(live)
+    local last = back and hl.get_window("address:" .. back) and back or anchor
+    if last then
+      focus_addr(last)
+    end
+    if back and last == back and holds(hl.get_window("address:" .. back), pointer) then
+      hl.dispatch(hl.dsp.cursor.move({ x = pointer.x, y = pointer.y }))
     end
   end, { timeout = 80, type = "oneshot" })
 end
@@ -525,7 +588,7 @@ local function super_fullscreen()
         set_fullscreen(covered, "unset", true)
       end
     end
-    restore_siblings(zoom, zoom.monitor)
+    restore_siblings(zoom, win.address)
     return
   end
   if column_zoom and win.address == column_zoom.focus then
@@ -535,7 +598,7 @@ local function super_fullscreen()
       set_fullscreen(win, "unset", false)
       set_fullscreen(win, "unset", true)
       hl.timer(function()
-        restore_siblings(zoom, true)
+        restore_siblings(zoom)
       end, { timeout = 80, type = "oneshot" })
       return
     end
@@ -564,13 +627,13 @@ local function super_fullscreen()
     set_fullscreen(win, "toggle")
     return
   end
-  local mates = column_siblings(ws, win.address)
+  local mates, index = column_siblings(ws, win.address)
   if not mates then
     row_cover = win.address
     set_fullscreen(win, "set", false)
     return
   end
-  column_zoom = { id = ws.id, focus = win.address, siblings = mates }
+  column_zoom = { id = ws.id, focus = win.address, siblings = mates, index = index }
   hold_arrange(200)
   for _, addr in ipairs(mates) do
     move_silent(hl.get_window("address:" .. addr), "special:column-zoom")
@@ -607,7 +670,7 @@ hl.on("window.active", function(win)
       set_fullscreen(covered, "unset", true)
     end
   end
-  restore_siblings(zoom, zoom.monitor)
+  restore_siblings(zoom, win and win.address)
 end)
 
 -- fit all needs a focused window on that workspace. After a drag the
@@ -691,7 +754,7 @@ hl.on("window.close", function(win)
     local zoom = column_zoom
     column_zoom = nil
     hl.timer(function()
-      restore_siblings(zoom, true)
+      restore_siblings(zoom)
     end, { timeout = 80, type = "oneshot" })
     return
   end
