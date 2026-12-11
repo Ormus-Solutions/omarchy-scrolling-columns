@@ -481,6 +481,22 @@ local function column_siblings(ws, addr)
   return nil
 end
 
+local function is_monitor_fullscreen(win)
+  return win and ((tonumber(win.fullscreen) or 0) >= 2 or win.fullscreen == true)
+end
+
+local function set_fullscreen(win, action, layout_aware)
+  local request = {
+    window = win,
+    mode = "fullscreen",
+    action = action,
+  }
+  if layout_aware ~= nil then
+    request.layout_aware = layout_aware
+  end
+  hl.dispatch(hl.dsp.window.fullscreen(request))
+end
+
 -- Put the parked windows back into their column, in the order they had.
 -- `back` is the window to end on: the one focus moved to. Without it the
 -- zoomed window keeps focus.
@@ -492,6 +508,19 @@ local function restore_siblings(zoom, back)
   -- the pointer is, to put it back when the mouse brought focus here.
   local pointer = back and hl.get_cursor_pos()
   hold_arrange(250)
+  -- With misc:on_focus_under_fullscreen = 1 the window focus moved to has
+  -- taken the full screen over. While it covers the monitor every focus
+  -- below would hand the full screen on, and its column cannot be read from
+  -- its position. Lift it for the restore and put it back at the end.
+  local cover = nil
+  local row = workspace_by_id(zoom.id)
+  for _, win in ipairs(row and tiled_on(row) or {}) do
+    if win.address ~= zoom.focus and is_monitor_fullscreen(win) then
+      cover = win.address
+      set_fullscreen(win, "unset", false)
+      set_fullscreen(win, "unset", true)
+    end
+  end
   -- A window joining a row lands right after the focused column. Focus the
   -- zoomed window first, so its mates land next to it and not next to
   -- whatever has focus now.
@@ -533,6 +562,11 @@ local function restore_siblings(zoom, back)
     end
     -- The moves above scroll the row. Fit it again, as a close does.
     fill_row(live)
+    local covering = cover and hl.get_window("address:" .. cover)
+    if covering then
+      row_cover = cover
+      set_fullscreen(covering, "set", false)
+    end
     local last = back and hl.get_window("address:" .. back) and back or anchor
     if last then
       focus_addr(last)
@@ -541,22 +575,6 @@ local function restore_siblings(zoom, back)
       hl.dispatch(hl.dsp.cursor.move({ x = pointer.x, y = pointer.y }))
     end
   end, { timeout = 80, type = "oneshot" })
-end
-
-local function is_monitor_fullscreen(win)
-  return win and ((tonumber(win.fullscreen) or 0) >= 2 or win.fullscreen == true)
-end
-
-local function set_fullscreen(win, action, layout_aware)
-  local request = {
-    window = win,
-    mode = "fullscreen",
-    action = action,
-  }
-  if layout_aware ~= nil then
-    request.layout_aware = layout_aware
-  end
-  hl.dispatch(hl.dsp.window.fullscreen(request))
 end
 
 local function schedule_row_restore(id)
@@ -587,6 +605,13 @@ local function super_fullscreen()
         set_fullscreen(covered, "unset", false)
         set_fullscreen(covered, "unset", true)
       end
+    end
+    -- This press is on a window that took the full screen over. It stops
+    -- covering, and the row comes back in the same press.
+    if is_monitor_fullscreen(win) then
+      row_cover = nil
+      set_fullscreen(win, "unset", false)
+      set_fullscreen(win, "unset", true)
     end
     restore_siblings(zoom, win.address)
     return
@@ -658,7 +683,10 @@ hl.on("window.active", function(win)
   if arrange_hold > 0 or not column_zoom then
     return
   end
-  if win and win.address == column_zoom.focus then
+  -- Focus on nothing is a menu opening, or Hyprland handing the full screen
+  -- from one window to the next. It is not a move to another window. The
+  -- event then carries a window without an address.
+  if not win or not win.address or win.address == column_zoom.focus then
     return
   end
   local zoom = column_zoom
@@ -670,7 +698,7 @@ hl.on("window.active", function(win)
       set_fullscreen(covered, "unset", true)
     end
   end
-  restore_siblings(zoom, win and win.address)
+  restore_siblings(zoom, win.address)
 end)
 
 -- fit all needs a focused window on that workspace. After a drag the

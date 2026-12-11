@@ -19,6 +19,7 @@
 #   m:X    move the pointer into X, off centre, then focus X (a mouse arriving)
 #   O:X    open window X here       O:X@2  open X on workspace 2, without focus
 #   X:X    close X
+#   F:X!  P!  f:X!   the same, without waiting before the next step: a fast hand
 #
 # After the steps, Super+F is pressed until nothing covers the screen.
 # Every test also checks that no window is left parked on the hidden
@@ -76,3 +77,12 @@ L2s | F:B O:N | N | [A] [B+C] [N]
 
 # Four columns do not fit the screen. The stack still comes back together.
 L4s | F:D f:A | A | [A] [B] [C] [D+E]
+
+# A stack covers the screen, then: Alt+Tab, a new window, another workspace.
+L2s | F:B P T         | A
+L2s | F:B P O:N       | N | [A] [B+C] [N]
+L2s | O:D@2 F:B P f:D | D
+
+# A fast hand: the next step lands before the plugin has finished the last.
+L2s | F:B! f:A P    | A
+L2s | F:B! P! f:A P | A

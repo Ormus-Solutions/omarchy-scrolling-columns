@@ -107,7 +107,7 @@ sc_stop() {
 spawn() {
   local rule="" i
   [ -n "${2:-}" ] && rule=", { workspace = \"$2 silent\" }"
-  hn dispatch "hl.dsp.exec_cmd(\"foot --app-id=$1 --title=$1 -o font=monospace:size=40 $SC_RUN/win.sh $1\"$rule)" >/dev/null
+  hn dispatch "hl.dsp.exec_cmd(\"foot --app-id=$1 --title=$1 -o font=monospace:size=110 $SC_RUN/win.sh $1\"$rule)" >/dev/null
   for i in $(seq 1 50); do
     hn clients -j | jq -e --arg c "$1" 'any(.[]; .class == $c and .mapped)' >/dev/null && break
     sleep 0.1
@@ -130,14 +130,20 @@ close() {
   sleep 0.9
 }
 
+# A step normally waits for the plugin's timers before the next one.
+# SC_QUICK=1 skips that wait: a fast hand.
+pause() {
+  [ "${SC_QUICK:-0}" = 1 ] || sleep "$1"
+}
+
 focus() {
   hn dispatch "hl.dsp.focus({ window = \"class:^$1\$\" })" >/dev/null
-  sleep "${2:-0.6}"
+  pause "${2:-0.6}"
 }
 
 superf() {
   hn eval 'sc.super_fullscreen()' >/dev/null
-  sleep 0.7
+  pause 0.7
 }
 
 alt_tab() {
