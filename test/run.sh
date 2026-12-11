@@ -98,6 +98,9 @@ for entry in "${TESTS[@]}"; do
   closeall
   hn reload >/dev/null
   sleep 0.4
+  # A test may have ended on another workspace or screen. Start on the wide one.
+  hn dispatch 'hl.dsp.focus({ workspace = "1" })' >/dev/null
+  sleep 0.2
   build "$layout" || exit 2
   sleep 0.4
   before="$(row)"
